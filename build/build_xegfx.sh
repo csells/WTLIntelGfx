@@ -6,7 +6,7 @@ R="$(cd "$(dirname "$0")/.." && pwd)"; X="$R"
 export XEGFX_OVERLAY="$R/xkpi"
 mkdir -p "$X/out"   # out/ is not in the repo, and the log below is the first thing written to it
 python3 "$X/harness/score.py" --obj > "$X/out/score.log" 2>&1 || { tail -20 "$X/out/score.log"; exit 1; }
-# a source that did not compile would be linked as panicking stubs (N-223 died in one), so stop here instead
+# Check the source count too. A missing object may leave no undefined symbols.
 read -r ok all < <(sed -nE 's/^total +([0-9]+)\/ *([0-9]+).*/\1 \2/p' "$X/out/score.log")
 [ -n "${ok:-}" ] && [ "$ok" = "$all" ] || { echo "STOP: ${ok:-?}/${all:-?} sources compiled"; grep -A3 "first errors" "$X/out/score.log"; exit 1; }
 bash "$X/tools/link.sh"

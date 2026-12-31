@@ -1,5 +1,5 @@
 #!/bin/bash
-# Links out/obj (from harness/score.py --obj) + the XNU side + generated stubs into out/XeGfx.kext and runs kcabi's
+# Links out/obj (from harness/score.py --obj) + the XNU side into out/XeGfx.kext and runs kcabi's
 # linkcheck on it.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -8,9 +8,8 @@ K="$SDK/System/Library/Frameworks/Kernel.framework/Headers"
 O="$ROOT/out/link"; rm -rf "$O"; mkdir -p "$O"
 python3 "$ROOT/tools/kpi_split.py"
 [ -s "$ROOT/out/kpi-clash.txt" ] && { echo "STOP: ABI clash, see out/kpi-clash.txt"; exit 1; }
-python3 "$ROOT/tools/stubs.py"
-xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -mkernel -ffreestanding -nostdinc -O2 -c \
-  "$ROOT/shim/src/stubs/xg_stubs.c" -o "$O/xg_stubs.o"
+# every FreeBSD function the drivers name has a definition: xg_ ones are the XNU side's, section$ ones the linker's
+awk '{ n = $2; sub(/^_/, "", n); if (n !~ /^(xg_|section\$)/) { print "STOP: nothing defines " n; bad = 1 } } END { exit bad }' "$ROOT/out/kpi-todo.txt"
 for cpp in "$ROOT"/shim/src/xnu/*.cpp; do
   xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -mkernel -nostdinc -isysroot "$SDK" -I"$K" \
     -I"$ROOT/shim/include" -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -std=c++17 -fno-rtti -fno-exceptions \
@@ -34,7 +33,7 @@ xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -c "$O/xg_fwblob.S" -o "$O/xg
 B="$ROOT/out/XeGfx.kext/Contents"; rm -rf "$ROOT/out/XeGfx.kext"; mkdir -p "$B/MacOS"
 find "$ROOT/out/obj" -name '*.o' > "$O/objs.txt"
 xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -nostdlib -Xlinker -kext -lkmodc++ -lkmod -lcc_kext \
-  -Xlinker -filelist -Xlinker "$O/objs.txt" "$O/xg_stubs.o" "$O/xg_fwblob.o" "$O"/*.cpp.o -o "$B/MacOS/XeGfx" 2> "$O/ld.txt" || {
+  -Xlinker -filelist -Xlinker "$O/objs.txt" "$O/xg_fwblob.o" "$O"/*.cpp.o -o "$B/MacOS/XeGfx" 2> "$O/ld.txt" || {
   grep -E 'Undefined|duplicate|error' "$O/ld.txt" | head -40; exit 1; }
 cp "$ROOT/kext/Info.plist" "$B/Info.plist"
 # GuC only for now: HuC and GSC need MEI (none on macOS), DMC only matters once i915 owns the display.

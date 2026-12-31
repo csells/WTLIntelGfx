@@ -19,7 +19,7 @@ RC=0; env PATH="$S:$PATH" bash "$T/build/build_xegfx.sh" > "$T/log.txt" 2>&1 || 
 [ -f "$T/linked" ] || bad "build_xegfx.sh never got to the link"
 
 # 2. link.sh without firmware stops; with XEGFX_NO_FW=1 it goes on; with the blob it goes on and copies it
-mk() { T=$W/$1; mkdir -p "$T/tools" "$T/kext" "$T/out/obj" "$T/fw"; cp "$REPO/tools/link.sh" "$T/tools/"; echo '<plist/>' > "$T/kext/Info.plist"; }
+mk() { T=$W/$1; mkdir -p "$T/tools" "$T/kext" "$T/out/obj" "$T/fw"; cp "$REPO/tools/link.sh" "$T/tools/"; echo "<plist/>" > "$T/kext/Info.plist"; : > "$T/out/kpi-todo.txt"; }
 link() { RC=0; env PATH="$S:$PATH" HOME="$T/home" XEGFX_FW="$T/fw" NO_LINKCHECK=1 "$@" bash "$T/tools/link.sh" > "$T/out.txt" 2>&1 || RC=$?; }
 mk l1; link; [ $RC != 0 ] || bad "link.sh builds without the GuC firmware"; grep -q 'mtl_guc_70.bin' "$T/out.txt" || bad "link.sh does not name the missing firmware"
 mk l2; link XEGFX_NO_FW=1; [ $RC = 0 ] || bad "XEGFX_NO_FW=1 does not let link.sh go on ($(tail -n1 "$T/out.txt"))"
