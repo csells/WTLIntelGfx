@@ -16,6 +16,8 @@ struct xg_drm_bo_fence {
 
 #define XG_DRM_IOCTL_BO_EXPORT_FENCE	_IOW('N', 0x42, struct xg_drm_bo_fence)
 #define XG_DRM_IOCTL_BO_IMPORT_FENCE	_IOW('N', 0x43, struct xg_drm_bo_fence)
+/* the number of this open of the node, which no other open gets: descriptors and node instances are used again */
+#define XG_DRM_IOCTL_OPEN_ID		_IOR('N', 0x44, __u64)
 
 struct drm_file;
 int xg_drm_bo_fence(struct drm_file *priv, int export, struct xg_drm_bo_fence *a);

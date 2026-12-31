@@ -267,7 +267,10 @@ xg_map_ioctl(void *lfile, void *key, unsigned long cmd, void *data)
 		err = xg_pciinfo(lfile, data);
 	else if (cmd == XG_DRM_IOCTL_BO_EXPORT_FENCE || cmd == XG_DRM_IOCTL_BO_IMPORT_FENCE)
 		err = xg_drm_bo_fence(((struct file *)lfile)->private_data, cmd == XG_DRM_IOCTL_BO_EXPORT_FENCE, data);
-	else
+	else if (cmd == XG_DRM_IOCTL_OPEN_ID) {
+		*(u64 *)data = ((struct drm_file *)((struct file *)lfile)->private_data)->client_id;
+		err = 0;
+	} else
 		return ENOTTY;	/* not ours: the drm ioctl path gets it */
 	return -err;		/* the shim speaks FreeBSD errno */
 }

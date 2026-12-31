@@ -27,7 +27,7 @@
    kwargs : libdrm_kw,
 --- a/xf86drm_xegfx.c
 +++ b/xf86drm_xegfx.c
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,435 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + *
@@ -37,7 +37,8 @@
 + * with its inode so a recycled number is noticed. A dma-buf stands for (DRM file, GEM handle); a sync_file stands
 + * for a syncobj on that DRM file, filled and drained by the XeGfx ioctls 'N' 0x42/0x43 and SYNCOBJ_TRANSFER.
 + *
-+ * Limits: a stand-in only works on the DRM file it came from; poll() on a sync_file stand-in always reports
++ * Limits: a stand-in only works on the DRM file it came from, and ioctls on itself only while the descriptor it was
++ * exported through is open; poll() on a sync_file stand-in always reports
 + * ready; opaque syncobj fds are snapshots, not shared syncobjs; SYNC_IOC_MERGE is not supported.
 + * <wtl> project: xegfx | author: watchthelight </wtl>
 + */
@@ -74,6 +75,7 @@
 +};
 +#define XG_DRM_IOCTL_BO_EXPORT_FENCE _IOW('N', 0x42, struct xg_drm_bo_fence)
 +#define XG_DRM_IOCTL_BO_IMPORT_FENCE _IOW('N', 0x43, struct xg_drm_bo_fence)
++#define XG_DRM_IOCTL_OPEN_ID _IOR('N', 0x44, uint64_t)
 +
 +enum { XG_DMABUF = 1, XG_SYNCFILE, XG_SYNCOBJ };
 +
@@ -83,7 +85,7 @@
 +    ino_t ino;
 +    int kind;
 +    int drm_fd;
-+    dev_t drm_rdev;     /* of drm_fd when the entry was made: the number may name another open since */
++    uint64_t drm_id;    /* the open drm_fd was when the entry was made: the number may name another since */
 +    uint32_t handle;    /* GEM handle for a dma-buf, syncobj otherwise */
 +};
 +
@@ -177,6 +179,48 @@
 +    raw_ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
 +}
 +
++/*
++ * Tells one open of a DRM node from every other, whichever of its descriptors is asked: the kernel numbers the opens and
++ * never gives a number twice, as it does descriptors and the node's instances. 0, or -1 and errno: then nothing is known, and
++ * the caller must not take it for any open. ENOTTY for another kind of file, which is not asked, and from a kernel that lacks
++ * the ioctl: nothing exported can be kept apart there, so nothing is.
++ */
++static int open_id(int fd, uint64_t *id)
++{
++    struct stat st;
++
++    *id = 0;
++    if (fstat(fd, &st) != 0)
++        return -1;
++    if (!S_ISCHR(st.st_mode) || !(st.st_rdev & XG_FD_INST_FLAG)) {
++        errno = ENOTTY;
++        return -1;
++    }
++    if (raw_ioctl(fd, XG_DRM_IOCTL_OPEN_ID, id) != 0) {
++        *id = 0;
++        return -1;
++    }
++    if (*id == 0) {
++        errno = ENOTTY;
++        return -1;
++    }
++    return 0;
++}
++
++/* fd is a descriptor of that open; -1 and errno where it is not, or cannot be told */
++static int is_open(int fd, uint64_t id)
++{
++    uint64_t now;
++
++    if (open_id(fd, &now) != 0)
++        return -1;
++    if (now != id) {
++        errno = EBADF;
++        return -1;
++    }
++    return 0;
++}
++
 +static int still_ours(const struct xg_efd *e)
 +{
 +    struct stat st;
@@ -184,19 +228,17 @@
 +    return fstat(e->fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_dev == e->dev && st.st_ino == e->ino;
 +}
 +
-+/* with xg_lock held: forget entry i, and its syncobj unless its DRM file is gone (the syncobj went with it) */
++/* with xg_lock held: forget entry i, and its syncobj where its DRM file is known to be there still (it goes with that) */
 +static void drop(int i)
 +{
-+    struct stat st;
-+
-+    if (xg_tab[i].kind != XG_DMABUF && fstat(xg_tab[i].drm_fd, &st) == 0 && st.st_rdev == xg_tab[i].drm_rdev)
++    if (xg_tab[i].kind != XG_DMABUF && is_open(xg_tab[i].drm_fd, xg_tab[i].drm_id) == 0)
 +        syncobj_destroy(xg_tab[i].drm_fd, xg_tab[i].handle);
 +    xg_tab[i] = xg_tab[--xg_n];
 +}
 +
-+static int new_efd(int kind, int drm_fd, uint32_t handle)
++static int new_efd(int kind, int drm_fd, uint64_t drm_id, uint32_t handle)
 +{
-+    struct xg_efd e = { .kind = kind, .drm_fd = drm_fd, .handle = handle };
++    struct xg_efd e = { .kind = kind, .drm_fd = drm_fd, .drm_id = drm_id, .handle = handle };
 +    struct stat st;
 +    int p[2], i;
 +
@@ -211,7 +253,6 @@
 +    e.fd = p[0];
 +    e.dev = st.st_dev;
 +    e.ino = st.st_ino;
-+    e.drm_rdev = fstat(drm_fd, &st) == 0 ? st.st_rdev : 0;
 +    pthread_mutex_lock(&xg_lock);
 +    /*
 +     * stand-ins the caller has closed since: their numbers now name something else, or nothing. The kernel has just
@@ -257,14 +298,6 @@
 +    return found;
 +}
 +
-+/* both descriptors are the same open of the same DRM node (each devfs clone open has its own minor) */
-+static int same_file(int a, int b)
-+{
-+    struct stat sa, sb;
-+
-+    return a == b || (fstat(a, &sa) == 0 && fstat(b, &sb) == 0 && sa.st_rdev == sb.st_rdev);
-+}
-+
 +static int syncobj_new(int drm_fd, uint32_t *h)
 +{
 +    struct drm_syncobj_create c = { 0 };
@@ -307,13 +340,15 @@
 +        return fail(EFAULT);
 +    if ((a->flags & ~XG_DMA_BUF_SYNC_RW) != 0 || (a->flags & XG_DMA_BUF_SYNC_RW) == 0)
 +        return fail(EINVAL);
++    if (is_open(e->drm_fd, e->drm_id) != 0)
++        return -1;              /* closed, with its objects: the number may name another open */
 +    f.flags = a->flags;
 +    if (request == XG_DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
 +        if (syncobj_new(e->drm_fd, &h) != 0)
 +            return -1;
 +        f.syncobj = h;
 +        if (raw_ioctl(e->drm_fd, XG_DRM_IOCTL_BO_EXPORT_FENCE, &f) != 0 ||
-+            (fd = new_efd(XG_SYNCFILE, e->drm_fd, h)) < 0) {
++            (fd = new_efd(XG_SYNCFILE, e->drm_fd, e->drm_id, h)) < 0) {
 +            int err = errno;
 +
 +            syncobj_destroy(e->drm_fd, h);
@@ -323,7 +358,7 @@
 +        return 0;
 +    }
 +    if (request == XG_DMA_BUF_IOCTL_IMPORT_SYNC_FILE) {
-+        if (!lookup(a->fd, &s) || s.kind == XG_DMABUF || !same_file(s.drm_fd, e->drm_fd))
++        if (!lookup(a->fd, &s) || s.kind == XG_DMABUF || s.drm_id != e->drm_id)
 +            return fail(EINVAL);
 +        f.syncobj = s.handle;
 +        return raw_ioctl(e->drm_fd, XG_DRM_IOCTL_BO_IMPORT_FENCE, &f);
@@ -332,17 +367,16 @@
 +}
 +
 +/* ioctls on the DRM node that would make the kernel create a descriptor, or take one */
-+static int drm_fd_ioctl(int fd, unsigned long request, void *arg, int *handled)
++static int drm_fd_ioctl(int fd, uint64_t id, unsigned long request, void *arg)
 +{
 +    struct xg_efd s;
 +    uint32_t h;
 +    int nfd;
 +
-+    *handled = 1;
 +    if (request == DRM_IOCTL_PRIME_HANDLE_TO_FD) {
 +        struct drm_prime_handle *p = arg;
 +
-+        if ((nfd = new_efd(XG_DMABUF, fd, p->handle)) < 0)
++        if ((nfd = new_efd(XG_DMABUF, fd, id, p->handle)) < 0)
 +            return -1;
 +        p->fd = nfd;
 +        return 0;
@@ -352,7 +386,7 @@
 +
 +        if (!lookup(p->fd, &s))
 +            return fail(EBADF);
-+        if (s.kind != XG_DMABUF || !same_file(s.drm_fd, fd))
++        if (s.kind != XG_DMABUF || s.drm_id != id)
 +            return fail(EINVAL);
 +        p->handle = s.handle;
 +        return 0;
@@ -364,7 +398,7 @@
 +        if (syncobj_new(fd, &h) != 0)
 +            return -1;
 +        if (syncobj_copy(fd, a->handle, a->point, h, 0) != 0 ||
-+            (nfd = new_efd(sync_file ? XG_SYNCFILE : XG_SYNCOBJ, fd, h)) < 0) {
++            (nfd = new_efd(sync_file ? XG_SYNCFILE : XG_SYNCOBJ, fd, id, h)) < 0) {
 +            int err = errno;
 +
 +            syncobj_destroy(fd, h);
@@ -378,7 +412,7 @@
 +
 +        if (!lookup(a->fd, &s))
 +            return fail(EBADF);
-+        if (s.kind == XG_DMABUF || !same_file(s.drm_fd, fd))
++        if (s.kind == XG_DMABUF || s.drm_id != id)
 +            return fail(EINVAL);
 +        if (a->flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE)
 +            return syncobj_copy(fd, s.handle, 0, a->handle, a->point);
@@ -393,17 +427,17 @@
 +        a->handle = h;
 +        return 0;
 +    }
-+    *handled = 0;
-+    return 0;
++    return fail(ENOTTY);
 +}
 +
-+/* an XeGfx node answers a fence export from GEM handle 0 with ENOENT; other nodes (drm-shim, NullMoth) with ENOTTY */
++/* an XeGfx node answers a fence export from GEM handle 0 with ENOENT; other nodes (drm-shim, NullMoth) with ENOTTY. No answer
++ * (the user client gives EIO) may be one. */
 +static int is_xegfx(int fd)
 +{
 +    struct xg_drm_bo_fence f = { .flags = 1 };
 +    int saved = errno, yes;
 +
-+    yes = raw_ioctl(fd, XG_DRM_IOCTL_BO_EXPORT_FENCE, &f) != 0 && errno == ENOENT;
++    yes = raw_ioctl(fd, XG_DRM_IOCTL_BO_EXPORT_FENCE, &f) != 0 && (errno == ENOENT || errno == EIO);
 +    errno = saved;
 +    return yes;
 +}
@@ -411,19 +445,22 @@
 +int drmXeGfxIoctl(int fd, unsigned long request, void *arg, int *ret)
 +{
 +    struct xg_efd e;
++    uint64_t id;
 +
 +    if (lookup(fd, &e)) {
 +        *ret = efd_ioctl(&e, request, arg);
 +        return 1;
 +    }
-+    if ((request == DRM_IOCTL_PRIME_HANDLE_TO_FD || request == DRM_IOCTL_PRIME_FD_TO_HANDLE ||
-+        request == DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD || request == DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE) && is_xegfx(fd)) {
-+        int handled;
-+
-+        *ret = drm_fd_ioctl(fd, request, arg, &handled);
-+        return handled;
-+    }
-+    return 0;
++    if (request != DRM_IOCTL_PRIME_HANDLE_TO_FD && request != DRM_IOCTL_PRIME_FD_TO_HANDLE &&
++        request != DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD && request != DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE)
++        return 0;
++    if (open_id(fd, &id) == 0)
++        *ret = drm_fd_ioctl(fd, id, request, arg);
++    else if (is_xegfx(fd))
++        *ret = -1;              /* never without knowing which open it is, and nothing the kernel could answer */
++    else
++        return 0;
++    return 1;
 +}
 +#endif
 --- a/xf86drm_xegfx.h
