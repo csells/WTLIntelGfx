@@ -206,7 +206,9 @@ void IOLockLock(IOLock *l)
 void IOLockUnlock(IOLock *l) { aliveLock(l); if (l->owner != gTurn + 1) m_fault("a lock is let go by a thread that does not hold it"); l->owner = 0; T[gTurn].locks--; }
 void IOLog(const char *fmt, ...) { if (gTrace < 2) return; va_list a; va_start(a, fmt); printf("      "); vprintf(fmt, a); va_end(a); }
 void IOSleep(unsigned ms) { waitFor(nullptr, nullptr, gNow + ms * 1000000ull); } void m_pass(unsigned ms) { point(true, &gNow, true); gNow += ms * 1000000ull; }
-bool PE_parse_boot_argn(const char *, void *, int) { return false; }
+// the autoarm is off in here: it is one more writer of the switch, and tests/call_test.cpp has its thread call
+bool PE_parse_boot_argn(const char *k, void *v, int) { if (strcmp(k, "xegfx_autoarm")) return false; *(int *)v = 0; return true; }
+OSObject *const kOSBooleanTrue = nullptr; void clock_interval_to_deadline(unsigned n, unsigned scale, uint64_t *t) { *t = gNow + (uint64_t)n * scale; }
 uint64_t m_now() { return gNow; } void clock_get_uptime(uint64_t *t) { point(true, &gNow); *t = gNow; } void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 
 // ---- thread calls: two threads serve them, so that a call without ONCE can overtake itself, as in xnu
@@ -216,6 +218,7 @@ thread_call_t thread_call_allocate_with_options(thread_call_func_t fn, void *p0,
 thread_call_t thread_call_allocate(thread_call_func_t fn, void *p0) { return thread_call_allocate_with_options(fn, p0, 0, 0); }
 static void aliveCall(MCall *c) { if (!c) { printf("FAIL: %s: a thread call that was never made\n", gCase); exit(1); } if (blockOf(c)->dead) m_fault("a thread call is used after it was freed"); }
 bool thread_call_enter(MCall *c) { point(true, C, true); aliveCall(c); bool &f = c->once && c->running ? c->again : c->pending; bool was = f; f = true; return was; }
+bool thread_call_enter_delayed(MCall *c, uint64_t) { return thread_call_enter(c); }
 bool thread_call_cancel(MCall *c) { point(true, C, true); aliveCall(c); bool was = c->again || c->pending; c->again = c->pending = false; return was; }
 bool thread_call_free(MCall *c) { point(true, C, true); aliveCall(c); if (c->pending || c->again) return false; bury(c); return true; }
 static MCall *asked() { for (int i = 0; i < gCalls; i++) if (C[i]->pending) return C[i]; return nullptr; }

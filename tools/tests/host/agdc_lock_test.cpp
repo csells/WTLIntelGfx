@@ -178,6 +178,7 @@ CASE(size, 0, "nothing starts when this macOS has Apple's class in another size,
     down();
 }
 
+static int gWrote; static void writeAndWait(void *) { gWrote = m_write("_agdc", 1); m_settle(); }
 static void onAndWait(void *) { m_write("_agdc", 1); m_settle(); }
 // undo: ( +pci->retain\(\); d->fPci = pci;.*\n)((?:.*\n)*?)( +if \(!d->start\(.*\n) => \2\3\1
 // undo: ( +d->fLock = IOLockAlloc.*\n.*\n)((?:.*\n)*?)( +if \(!d->start\(.*\n) => \2\3\1
@@ -197,21 +198,23 @@ CASE(earlylink, 2, "the same with a link query")
     down();
 }
 static void startLoader(void *) { if (!gLoader->start(gRoot)) m_fault("the loader did not start"); }
-// undo: ( +)(if \(!gAgdcCall\) gAgdcCall = .*\n.*\n +)(nvdaAgdcInstallSysctl\(\);) => \1\3 \2
+// undo: return nvdaAgdcAsk\(v\) \? 0 : ENXIO;((?:.*\n)*?)( +)(if \(!gAgdcCall\.begin.*\n) +(nvdaAgdcInstallSysctl\(\);) => (void)nvdaAgdcAsk(v); return 0;\1\2\4 \3
 CASE(earlywrite, 2, "the switch is written as soon as it exists")
 {
-    load(2); m_spawn(startLoader); m_spawn(onAndWait); m_join(); m_settle(); down();
+    load(2); gWrote = -1; m_spawn(startLoader); m_spawn(writeAndWait); m_join(); m_settle();
+    if (gWrote == 0 && !m_service("DeviceControl")) m_fault("the switch took the 1, and nothing was started");
+    down();
 }
 
 static void on(void *) { m_write("_agdc", 1); }
-// undo: THREAD_CALL_OPTIONS_ONCE => 0
+// undo: return gAgdcCall\.ask\(0\); => nvdaAgdcWorkBody(); return true;
 CASE(twice, 2, "the switch is written twice at once")
 {
     boot(2); m_spawn(on); m_spawn(on); m_join(); m_settle(); int n; m_service("DeviceControl", &n);
     if (n != 1) m_fault("%d services are on the GPU", n);
     down();
 }
-// undo: if \(thread_call_cancel\(gAgdcCall\)\) OSDecrementAtomic\(&gAgdcBusy\); => thread_call_cancel(gAgdcCall);
+// undo: gAgdcCall\.end\("the worker"\); => thread_call_cancel(gAgdcCall.call); thread_call_free(gAgdcCall.call);
 CASE(out, 2, "the kext is unloaded right after the switch was written")
 {
     boot(2); m_spawn(on); m_spawn(stopLoader, nullptr, true); m_join(); m_unload();

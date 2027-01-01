@@ -73,7 +73,8 @@ void clock_get_uptime(uint64_t *), nanoseconds_to_absolutetime(uint64_t, uint64_
 typedef struct MCall *thread_call_t; typedef void *thread_call_param_t; typedef void (*thread_call_func_t)(thread_call_param_t, thread_call_param_t);
 enum { THREAD_CALL_PRIORITY_HIGH = 0, THREAD_CALL_OPTIONS_ONCE = 1 };
 thread_call_t thread_call_allocate(thread_call_func_t, void *), thread_call_allocate_with_options(thread_call_func_t, void *, int, int);
-bool thread_call_enter(thread_call_t), thread_call_cancel(thread_call_t), thread_call_free(thread_call_t);
+enum { kMillisecondScale = 1000000 }; void clock_interval_to_deadline(unsigned, unsigned, uint64_t *); bool thread_call_enter_delayed(thread_call_t, uint64_t);
+extern OSObject *const kOSBooleanTrue; bool thread_call_enter(thread_call_t), thread_call_cancel(thread_call_t), thread_call_free(thread_call_t);
 struct sysctl_req { const int *newptr; int out; };
 struct sysctl_oid { const char *oid_name; int (*handler)(sysctl_oid *, void *, int, sysctl_req *); void *arg1; int size; };
 #define SYSCTL_HANDLER_ARGS (struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)

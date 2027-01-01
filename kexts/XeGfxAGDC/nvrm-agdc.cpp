@@ -74,6 +74,7 @@ extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS;
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 #include "AppleGraphicsDeviceControl_re.h"
 #include "nvrm-agdc-k5.h"
+#include "nvrm-agdc-call.h"
 #pragma pack(push, 1)
 struct NVAGDCVendorInfo {
     uint32_t version;
@@ -327,7 +328,7 @@ IOReturn NVDADeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned 
     return kIOReturnUnsupported;
 }
 
-static int gAgdcState = 0; static NVDADeviceControl *gAgdc = nullptr; static thread_call_t gAgdcCall = nullptr; static int gAgdcWant = 0;
+static int gAgdcState = 0; static NVDADeviceControl *gAgdc = nullptr; static NvdaAgdcCall gAgdcCall; static int gAgdcWant = 0;
 static IOService *gAgdcFBRef = nullptr;
 void NVDADeviceControl::free(void)
 {
@@ -398,7 +399,6 @@ static void nvdaAgdcScan(IOService *pci, NVAGDCTable *t, char *map, size_t mapBy
     FBLOG("AGDC: slot table %s (%u framebuffer node(s) seen)", map, seen);
 }
 
-static SInt32 gAgdcBusy = 0;   // worker runs that were asked for and are not over
 static void nvdaAgdcWorkBody(void);
 // AppleGraphicsDeviceControl_re.h declares the base class with the size it has in one macOS build (0x110). Our class
 // adds fields behind it, so on a build where the real class is another size they would overlay its members: derive
@@ -414,7 +414,7 @@ static unsigned long agdcBaseSizeInKernel(void)
 }
 static void nvdaAgdcWork(thread_call_param_t, thread_call_param_t)
 {
-    nvdaAgdcWorkBody(); OSDecrementAtomic(&gAgdcBusy);
+    nvdaAgdcWorkBody(); gAgdcCall.done();
 }
 static void nvdaAgdcWorkBody(void)
 {
@@ -449,6 +449,8 @@ static void nvdaAgdcWorkBody(void)
         FBLOG("AGDC: terminate -> %d (a reboot is the certain way back; this is the polite one)", ok);
     }
 }
+// The only way to the worker. One that waits already will see gAgdcWant.
+static bool nvdaAgdcAsk(int want) { gAgdcWant = want; return gAgdcCall.ask(0); }   // false: nobody will do it
 static int nvrmfb_agdc_sysctl SYSCTL_HANDLER_ARGS
 {
     int v = gAgdcState; int err = sysctl_handle_int(oidp, &v, 0, req);
@@ -458,10 +460,7 @@ static int nvrmfb_agdc_sysctl SYSCTL_HANDLER_ARGS
     // a terminated client on the live iGPU is the FLR risk the XeGfx notes warn about: up only, a reboot takes it down
     if (v == 0) return EPERM;
 #endif
-    gAgdcWant = v;
-    OSIncrementAtomic(&gAgdcBusy);
-    if (thread_call_enter(gAgdcCall)) OSDecrementAtomic(&gAgdcBusy);   // one is waiting already and will see gAgdcWant
-    return 0;
+    return nvdaAgdcAsk(v) ? 0 : ENXIO;
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_agdc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, nvrmfb_agdc_sysctl, "I",
             "write 1 = create our AppleGraphicsDeviceControl object, 0 = terminate it; reads the state (1 UP, <0 failed step)");
@@ -519,6 +518,51 @@ static void nvdaAgdcInstallSysctl(void)
 #endif
 }
 
+#ifdef NMX_XEGFX
+// On by itself (boot-arg xegfx_autoarm=0: off): once XeGfxAccel has armed the panel's display pipe by itself, do what
+// debug.xegfx_agdc_k5=1 and then debug.xegfx_agdc=1 do. Without XeGfxAccel's arming nothing here changes anything.
+enum { kAgdcAutoPollMs = 100, kAgdcAutoPolls = 600 };   // one minute: the accelerator came up 9 s after this kext on Lynx
+static NvdaAgdcCall gAgdcAutoCall;
+static bool gAgdcAutoAsked = false;
+static int  gAgdcAutoPoll = 0;
+static bool nvdaAgdcAccelArmed(void)
+{
+    OSDictionary *m = IOService::serviceMatching("NMXAccel"); if (!m) return false;
+    IOService *a = IOService::copyMatchingService(m); m->release(); if (!a) return false;
+    OSObject *p = a->copyProperty("XeGfxAutoArmed"); const bool on = p == kOSBooleanTrue;
+    OSSafeReleaseNULL(p); a->release(); return on;
+}
+static bool nvdaAgdcAutoStep(void)   // true = look again later
+{
+    if (!gAgdcAutoAsked && gAgdcState == 0 && nvdaAgdcAccelArmed()) {
+        // K5 first: a query that arrives while the service is starting must not be refused
+        gAgdcAutoAsked = true; gAgdcK5 = 1; (void)nvdaAgdcAsk(1);
+    } else if (gAgdcState == 1) {
+        FBLOG("autoarm: AGDC up, K5 %d", gAgdcK5); return false;
+    } else if (gAgdcState != 0) {
+        FBLOG("autoarm: AGDC did not start (state %d)", gAgdcState); return false;
+    }
+    if (++gAgdcAutoPoll < kAgdcAutoPolls) return true;
+    FBLOG("autoarm: gave up after %d s (%s)", kAgdcAutoPolls * kAgdcAutoPollMs / 1000,
+          gAgdcAutoAsked ? "AGDC never came up" : "XeGfxAccel did not arm the panel");
+    return false;
+}
+static void nvdaAgdcAuto(thread_call_param_t, thread_call_param_t)
+{
+    if (nvdaAgdcAutoStep()) (void)gAgdcAutoCall.ask(kAgdcAutoPollMs);
+    gAgdcAutoCall.done();
+}
+static void nvdaAgdcAutoBegin(void)
+{
+    int on = 1;
+    PE_parse_boot_argn("xegfx_autoarm", &on, sizeof on);
+    if (on != 1) return;
+    gAgdcAutoAsked = false; gAgdcAutoPoll = 0;
+    if (!gAgdcAutoCall.begin(nvdaAgdcAuto)) { FBLOG("autoarm: no thread call -- arm with the sysctls"); return; }
+    FBLOG("autoarm: waiting for XeGfxAccel"); (void)gAgdcAutoCall.ask(kAgdcAutoPollMs);
+}
+#endif
+
 class NVDAGDCLoader : public IOService {
     OSDeclareDefaultStructors(NVDAGDCLoader)
 public:
@@ -535,21 +579,21 @@ bool NVDAGDCLoader::start(IOService *provider)
 #ifdef NMX_XEGFX
     { int v = 0; if (PE_parse_boot_argn("xegfxagdc_fbcapex", &v, sizeof v)) gAgdcFbcapex = v != 0; }   // <wtl> A/B switch, off by default </wtl>
 #endif
-    // made before anybody can write the switch; ONCE: a write during a run gives another run after it, never one beside it
-    if (!gAgdcCall) gAgdcCall = thread_call_allocate_with_options(nvdaAgdcWork, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
-    if (!gAgdcCall) return false;
-    nvdaAgdcInstallSysctl(); FBLOG("loaded; idle until `sysctl debug.%s=1`", sysctl__debug_nvrmfb_agdc.oid_name); return true;
+    if (!gAgdcCall.begin(nvdaAgdcWork)) return false;   // before anybody can write the switch
+    nvdaAgdcInstallSysctl(); FBLOG("loaded; idle until `sysctl debug.%s=1`", sysctl__debug_nvrmfb_agdc.oid_name);
+#ifdef NMX_XEGFX
+    nvdaAgdcAutoBegin();
+#endif
+    return true;
 }
 void NVDAGDCLoader::stop(IOService *provider)
 {
     nvdaAgdcRemoveSysctl();
-    if (gAgdcCall) {
-        if (thread_call_cancel(gAgdcCall)) OSDecrementAtomic(&gAgdcBusy);
-        int spins = 0;
-        while (gAgdcBusy && spins++ < 200) IOSleep(10);
-        if (gAgdcBusy) FBLOG("stop: the worker is STILL running after 2 s — leaving its thread call allocated rather than freeing it under it");
-        else { thread_call_free(gAgdcCall); gAgdcCall = nullptr; }
-    }
-    if (gAgdc && !gAgdcBusy) { gAgdcWant = 0; nvdaAgdcWorkBody(); }
+#ifdef NMX_XEGFX
+    gAgdcAutoCall.end("autoarm"); gAgdcAutoCall.forget();   // it asks the worker, so it ends first
+#endif
+    gAgdcCall.end("the worker");
+    gAgdcCall.forget();   // the switch is gone, and its last writer with it
+    if (gAgdc) { gAgdcWant = 0; nvdaAgdcWorkBody(); }
     IOService::stop(provider);
 }
